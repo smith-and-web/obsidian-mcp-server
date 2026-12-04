@@ -1323,7 +1323,7 @@ export class VaultManager {
     const fullPath = this._resolve(notePath);
     const fileContent = await fs.readFile(fullPath, 'utf-8');
 
-    const range = sectionRange(fileContent, heading, notePath);
+    const range = sectionRange(fileContent, heading, notePath, 'write');
     const updated = writeSection(fileContent, range, content, 'append');
     if (updated !== fileContent) await fs.writeFile(fullPath, updated, 'utf-8');
     return { path: notePath, heading, appended: true };
@@ -1337,7 +1337,7 @@ export class VaultManager {
     const fullPath = this._resolve(notePath);
     const fileContent = await fs.readFile(fullPath, 'utf-8');
 
-    const range = sectionRange(fileContent, heading, notePath);
+    const range = sectionRange(fileContent, heading, notePath, 'write');
     const updated = writeSection(fileContent, range, newContent, 'replace');
     if (updated !== fileContent) await fs.writeFile(fullPath, updated, 'utf-8');
     return { path: notePath, heading, replaced: true };
@@ -1375,7 +1375,7 @@ export class VaultManager {
     const fullPath = this._resolve(notePath);
     const fileContent = await fs.readFile(fullPath, 'utf-8');
 
-    const { start, end } = sectionRange(fileContent, heading, notePath, true);
+    const { start, end } = sectionRange(fileContent, heading, notePath);
     return { path: notePath, heading, content: fileContent.slice(start, end).trim() };
   }
 

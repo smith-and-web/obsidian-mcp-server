@@ -1,3 +1,5 @@
+import { sectionHeadingBlocks } from './sectionMarkdown.js';
+
 interface MarkdownHeading {
   heading: string;
   text: string;
@@ -8,68 +10,73 @@ interface MarkdownHeading {
 }
 
 export function markdownHeadings(content: string): MarkdownHeading[] {
-  const headings: MarkdownHeading[] = [];
-  let offset = 0;
-  let fence: string | undefined;
-  const lines = content.split('\n');
-  const frontmatterEnd = /^---\r?$/.test(lines[0])
-    ? lines.findIndex((line, index) => index > 0 && /^---\r?$/.test(line))
+  const eol = /\r\n|\r|\n/g;
+  const lines = content.split(eol);
+  const offsets = [0, ...Array.from(content.matchAll(eol), match => match.index + match[0].length)];
+  const frontmatterEnd = /^\uFEFF?---$/.test(lines[0])
+    ? lines.findIndex((line, index) => index > 0 && /^---[ \t]*$/.test(line))
     : -1;
-
-  for (const [index, rawLine] of lines.entries()) {
-    const line = rawLine.replace(/\r$/, '');
-    const start = offset;
-    offset += rawLine.length + 1;
-    if (index <= frontmatterEnd) continue;
-
-    if (fence) {
-      const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/)?.[1];
-      if (close?.startsWith(fence)) fence = undefined;
-      continue;
-    }
-
-    const opening = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
-    if (opening) {
-      fence = opening;
-      continue;
-    }
-
-    const match = line.match(/^(#{1,6})[ \t]+(\S.*)$/);
-    if (match) {
-      headings.push({
-        heading: line.trimEnd(),
-        text: match[2].trimEnd(),
-        level: match[1].length,
-        line: index + 1,
-        offset: start,
-        end: start + line.length,
-      });
-    }
-  }
-  return headings;
+  const markdown = lines
+    .slice(frontmatterEnd + 1)
+    .join('\n')
+    .replace(/^\uFEFF/, '');
+  // Keep ranges in the original document so a write never reserializes surrounding Markdown.
+  return sectionHeadingBlocks(markdown).map(({ boundary, endLine, line, ...heading }) => {
+    const end = frontmatterEnd + endLine;
+    return {
+      ...heading,
+      line: frontmatterEnd + line + 1,
+      offset: offsets[frontmatterEnd + boundary],
+      end: offsets[end] + lines[end].length,
+    };
+  });
 }
 
 export function sectionRange(
   content: string,
   heading: string,
   notePath: string,
-  allowBareHeading = false
+  mode: 'read' | 'write' = 'read'
 ): { start: number; end: number } {
   const headings = markdownHeadings(content);
-  const requested = heading.trimEnd();
-  let index = headings.findIndex(candidate => candidate.heading === requested);
-
-  if (index < 0 && allowBareHeading && !/^#{1,6}(?:[ \t]|$)/.test(heading.trim())) {
-    const matches = headings.filter(candidate => candidate.text === heading.trim());
-    if (matches.length > 1) {
+  const literal = /^#{1,6}(?:[ \t]|$)/.test(heading.trim());
+  const requested = heading.trim();
+  const matches = headings.filter(
+    candidate =>
+      (literal
+        ? candidate.heading
+        : mode === 'write'
+          ? candidate.text.replace(/[ \t]+#+$/, '')
+          : candidate.text) === requested
+  );
+  if (matches.length > 1 && (mode === 'write' || !literal)) {
+    if (mode === 'read') {
       const choices = matches.map(match => `"${match.heading}" (line ${match.line})`).join(', ');
       throw new Error(`Heading "${heading}" is ambiguous in ${notePath}: ${choices}`);
     }
-    if (matches.length === 1) index = headings.indexOf(matches[0]);
+    const lines = matches.map(candidate => candidate.line).join(', ');
+    const duplicates = new Set(matches.map(candidate => candidate.heading)).size < matches.length;
+    const hint = duplicates
+      ? 'Disambiguate the document or use a targeted edit; the same literal heading is ambiguous.'
+      : 'Use a unique literal heading including its # prefix.';
+    throw new Error(`Heading "${heading}" is ambiguous in ${notePath} at lines ${lines}. ${hint}`);
   }
-
-  if (index < 0) throw new Error(`Heading "${heading}" not found in ${notePath}`);
-
+  if (!matches.length) {
+    const message = `Heading "${heading}" not found in ${notePath}`;
+    if (mode === 'read') throw new Error(message);
+    const suggestions: string[] = [];
+    let remaining = 1200;
+    for (const candidate of headings) {
+      if (suggestions.length === 25) break;
+      const suggestion = `${JSON.stringify(candidate.heading)} (line ${candidate.line})`;
+      if (suggestion.length + 2 > remaining) continue;
+      suggestions.push(suggestion);
+      remaining -= suggestion.length + 2;
+    }
+    const hint = suggestions.length ? ` Available headings: ${suggestions.join(', ')}.` : '';
+    throw new Error(`${message}.${hint} See list-headings for the full outline.`);
+  }
+  const index = headings.indexOf(matches[0]);
   const current = headings[index];
   const next = headings.slice(index + 1).find(candidate => candidate.level <= current.level);
   return { start: current.end, end: next?.offset ?? content.length };

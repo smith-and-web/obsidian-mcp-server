@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.18.2] - 2026-12-04
+
+### Fixed
+
+- Section reads, writes and outlines recognize visible Markdown headings, preserve sibling sections, and ignore headings hidden in comments or code.
+- Append and replace accept a unique bare heading and report matching line numbers when a write is ambiguous.
+- Reuse parsed paragraph positions when outlining notes with repeated standalone Obsidian comments.
+
 ## [1.18.1] - 2026-11-20
 
 ### Fixed

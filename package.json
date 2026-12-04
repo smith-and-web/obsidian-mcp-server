@@ -1,6 +1,6 @@
 {
   "name": "@smith-and-web/obsidian-mcp-server",
-  "version": "1.18.1",
+  "version": "1.18.2",
   "description": "A Model Context Protocol (MCP) server for Obsidian vault management via SSE transport, with optional pgvector-backed semantic search",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -68,6 +68,7 @@
     "@modelcontextprotocol/sdk": "^1.0.4",
     "express": "^5.2.1",
     "gray-matter": "^4.0.3",
+    "micromark": "4.0.3",
     "pg": "^8.23.1",
     "pgvector": "^0.3.0",
     "yaml": "^2.9.1"
