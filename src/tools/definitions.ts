@@ -460,7 +460,11 @@ export const toolDefinitions: ToolDefinition[] = [
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Path to the note' },
-        heading: { type: 'string', description: "Markdown heading (e.g., '### Thinking Style')" },
+        heading: {
+          type: 'string',
+          description:
+            "A unique Markdown heading (e.g., '### Thinking Style') or unique bare heading text",
+        },
         content: { type: 'string', description: 'Content to append to the section' },
       },
       required: ['path', 'heading', 'content'],
@@ -473,7 +477,11 @@ export const toolDefinitions: ToolDefinition[] = [
       type: 'object',
       properties: {
         path: { type: 'string', description: 'Path to the note' },
-        heading: { type: 'string', description: "Markdown heading (e.g., '### Thinking Style')" },
+        heading: {
+          type: 'string',
+          description:
+            "A unique Markdown heading (e.g., '### Thinking Style') or unique bare heading text",
+        },
         content: { type: 'string', description: 'New content for the section' },
       },
       required: ['path', 'heading', 'content'],
