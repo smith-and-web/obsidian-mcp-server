@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `POST /sse` answers notifications such as `notifications/initialized` with `202 Accepted` and no body, as Streamable HTTP requires. It used to return an empty result with id `0`, which rmcp clients (Goose) read as a second reply to `initialize` and refused to connect. Other unhandled requests now echo their own id.
+
 ## [1.18.2] - 2026-12-04
 
 ### Fixed

@@ -67,6 +67,22 @@ describe('createMCPServer handlePostRequest', () => {
     expect(Array.isArray(res.body.result.prompts)).toBe(true);
   });
 
+  it('answers a notification with 202 and no body', async () => {
+    const res = makeRes();
+    await handlePostRequest(makeReq({ jsonrpc: '2.0', method: 'notifications/initialized' }), res);
+
+    expect(res.statusCode).toBe(202);
+    expect(res.end).toHaveBeenCalled();
+    expect(res.json).not.toHaveBeenCalled();
+  });
+
+  it('echoes the request id for other requests such as ping', async () => {
+    const res = makeRes();
+    await handlePostRequest(makeReq({ jsonrpc: '2.0', id: 7, method: 'ping' }), res);
+
+    expect(res.body).toEqual({ jsonrpc: '2.0', id: 7, result: {} });
+  });
+
   it('leaves the initialize response unchanged', async () => {
     const res = makeRes();
     await handlePostRequest(makeReq({ jsonrpc: '2.0', id: 4, method: 'initialize' }), res);

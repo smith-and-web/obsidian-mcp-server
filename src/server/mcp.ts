@@ -19,7 +19,7 @@ const serverVersion = JSON.parse(
 
 interface MCPRequest {
   method: string;
-  id: number | string;
+  id?: number | string | null;
   params?: {
     name: string;
     arguments: Record<string, unknown>;
@@ -201,6 +201,13 @@ export function createMCPServer(
   async function handlePostRequest(req: Request, res: Response): Promise<Response | void> {
     const { method, id, params } = req.body as MCPRequest;
 
+    // A message without an id is a notification (or a client's response): Streamable HTTP
+    // answers it with 202 and no body. A JSON-RPC body here reads as a second reply to the
+    // last request, which rmcp clients (Goose) reject during initialize.
+    if (id === undefined || id === null) {
+      return res.status(202).end();
+    }
+
     if (method === 'initialize') {
       const sessionId = randomUUID();
       const clientInfo = params?.clientInfo;
@@ -302,10 +309,10 @@ export function createMCPServer(
       });
     }
 
-    // Default response for other methods
+    // Default response for other requests (an empty result is what ping expects)
     return res.json({
       jsonrpc: '2.0',
-      id: id || 0,
+      id,
       result: {},
     });
   }
