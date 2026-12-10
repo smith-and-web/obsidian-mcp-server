@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `POST /sse` answers methods it does not implement with JSON-RPC `-32601 Method not found` instead of an empty result. Goose 1.61 (protocol `2026-07-28`) opens with `server/discover` and falls back to `initialize` only on that error, so it could not connect. `ping` still returns an empty result.
+
 ## [1.18.3] - 2026-12-09
 
 ### Fixed

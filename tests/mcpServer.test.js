@@ -83,6 +83,17 @@ describe('createMCPServer handlePostRequest', () => {
     expect(res.body).toEqual({ jsonrpc: '2.0', id: 7, result: {} });
   });
 
+  it('answers an unknown method such as server/discover with Method not found', async () => {
+    const res = makeRes();
+    await handlePostRequest(makeReq({ jsonrpc: '2.0', id: 0, method: 'server/discover' }), res);
+
+    expect(res.body).toEqual({
+      jsonrpc: '2.0',
+      id: 0,
+      error: { code: -32601, message: 'Method not found: server/discover' },
+    });
+  });
+
   it('leaves the initialize response unchanged', async () => {
     const res = makeRes();
     await handlePostRequest(makeReq({ jsonrpc: '2.0', id: 4, method: 'initialize' }), res);

@@ -309,11 +309,17 @@ export function createMCPServer(
       });
     }
 
-    // Default response for other requests (an empty result is what ping expects)
+    if (method === 'ping') {
+      return res.json({ jsonrpc: '2.0', id, result: {} });
+    }
+
+    // Anything else is a method this server does not implement. Clients on newer protocol
+    // versions (Goose: 2026-07-28) open with server/discover and fall back to initialize
+    // only on Method not found; an empty result reads as a broken discover reply.
     return res.json({
       jsonrpc: '2.0',
       id,
-      result: {},
+      error: { code: -32601, message: `Method not found: ${method}` },
     });
   }
 
