@@ -69,10 +69,7 @@ describe('createMCPServer handlePostRequest', () => {
 
   it('answers a notification with 202 and no body', async () => {
     const res = makeRes();
-    await handlePostRequest(
-      makeReq({ jsonrpc: '2.0', method: 'notifications/initialized' }),
-      res
-    );
+    await handlePostRequest(makeReq({ jsonrpc: '2.0', method: 'notifications/initialized' }), res);
 
     expect(res.statusCode).toBe(202);
     expect(res.end).toHaveBeenCalled();
