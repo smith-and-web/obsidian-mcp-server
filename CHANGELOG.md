@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Conditional writes.** `read-note` (including the outline and `frontmatterOnly` responses), `read-multiple-notes`, `read-section`, `get-frontmatter` and `get-notes-info` return `sha`, the sha256 of the note's full content. Every write tool except `create-note` (`edit-note`, `write-note`, `update-frontmatter`, `add-tags`, `remove-tags`, `append-to-file`, `append-to-section`, `replace-section`, `insert-at-marker`, `find-replace` on one note) takes an optional `expectedSha`. When the note no longer matches, the tool returns `{conflict: true, reason: "sha-mismatch", currentSha}` and writes nothing. A conditional write stages the new content next to the note, re-checks it and renames it over the note; a save that lands between the read and the rename returns `reason: "raced"` instead of being overwritten. Conditional writes return the new `sha`, so a client can chain writes.
+- `create-note` takes `ifAbsent`: the note is created exclusively, and an existing note is left alone (`reason: "exists"`). The default still overwrites.
+- `ATOMIC_WRITES=true` sends every write through the same conditional commit path, with or without `expectedSha` (default `false`). Writes then report their new `sha`.
+
+### Changed
+
+- Every write tool now realpath-checks the path: a write through a symlinked directory that leads outside the vault, or to a symlinked note, is refused. Reads are unchanged.
+
 ## [1.18.4] - 2026-12-10
 
 ### Fixed

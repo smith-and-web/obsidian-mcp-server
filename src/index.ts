@@ -24,6 +24,7 @@ const PORT = process.env.PORT || 3000;
 const VAULT_PATH = process.env.VAULT_PATH || '/vault';
 const COMPACT_RESPONSES = process.env.COMPACT_RESPONSES === 'true';
 const API_KEY = process.env.API_KEY;
+const ATOMIC_WRITES = process.env.ATOMIC_WRITES === 'true';
 const INSTRUCTIONS = readInstructions();
 const KEEPALIVE = readKeepaliveConfig();
 if (KEEPALIVE.error) console.error(`${KEEPALIVE.error}; using ${KEEPALIVE.seconds}s`);
@@ -49,6 +50,7 @@ const vaultManager = new VaultManager(VAULT_PATH, {
   compactResponses: COMPACT_RESPONSES,
   readOutlineTokens: READ_OUTLINE_TOKENS,
   searchBudgetTokens: SEARCH_VAULT_BUDGET_TOKENS,
+  atomicWrites: ATOMIC_WRITES,
 });
 
 // Optional semantic search (pgvector + Ollama), enabled by DATABASE_URL
@@ -112,6 +114,7 @@ app.listen(PORT, () => {
   console.log(`Obsidian MCP SSE server running on port ${PORT}`);
   console.log(`Vault path: ${VAULT_PATH}`);
   console.log(`Compact responses: ${COMPACT_RESPONSES}`);
+  console.log(`Atomic writes: ${ATOMIC_WRITES}`);
   console.log(
     `Read outline above: ${READ_OUTLINE_TOKENS || 'off'}; search-vault budget: ${SEARCH_VAULT_BUDGET_TOKENS || 'off'}`
   );

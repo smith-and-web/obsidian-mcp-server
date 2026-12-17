@@ -13,6 +13,13 @@ export interface ToolDefinition {
   };
 }
 
+/** Optional on every write tool except create-note: the conditional-write guard. */
+const expectedSha = {
+  type: 'string',
+  description:
+    'sha256 returned by read-note, read-section, get-frontmatter or get-notes-info. When given, the write only happens if the note is unchanged since that read; otherwise the result is {conflict: true, reason, currentSha} and nothing is written. Re-read and retry on a conflict.',
+};
+
 export const toolDefinitions: ToolDefinition[] = [
   // ============================================
   // Note Operations
@@ -79,6 +86,11 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        ifAbsent: {
+          type: 'boolean',
+          description:
+            'Only create the note if it does not exist; an existing note is left alone and the result is {conflict: true, reason: "exists"}. Default false (overwrite).',
+        },
         path: { type: 'string', description: 'Path for the new note' },
         content: { type: 'string', description: 'Content of the note' },
       },
@@ -91,6 +103,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         content: { type: 'string', description: 'New content' },
       },
@@ -144,6 +157,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         content: { type: 'string', description: 'Content to write' },
         mode: {
@@ -249,6 +263,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         updates: {
           type: 'object',
@@ -273,6 +288,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         tags: {
           type: 'array',
@@ -295,6 +311,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         tags: {
           type: 'array',
@@ -446,6 +463,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         content: { type: 'string', description: 'Content to append' },
       },
@@ -459,6 +477,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         heading: {
           type: 'string',
@@ -476,6 +495,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         heading: {
           type: 'string',
@@ -493,6 +513,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         marker: { type: 'string', description: 'Text marker to find' },
         content: { type: 'string', description: 'Content to insert' },
@@ -555,6 +576,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to file or directory' },
         find: { type: 'string', description: 'Text or regex pattern to find' },
         replace: { type: 'string', description: 'Replacement text' },

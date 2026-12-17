@@ -203,13 +203,15 @@ Or connect directly to the SSE endpoint at `http://localhost:3001/sse` if the cl
 |------|-------------|
 | `read-note` | Read note contents (supports `frontmatterOnly` for efficiency) |
 | `read-multiple-notes` | Batch read multiple notes |
-| `create-note` | Create a new note |
+| `create-note` | Create a new note (`ifAbsent: true` refuses to overwrite an existing one) |
 | `edit-note` | Replace note contents |
 | `write-note` | Write with modes: overwrite, append, or prepend |
 | `delete-note` | Delete a note (requires confirmation) |
 | `move-note` | Move/rename a note |
 | `duplicate-note` | Copy a note to a new location |
 | `get-notes-info` | Get file metadata without reading content |
+
+**Conditional writes.** Read tools return `sha` (sha256 of the whole note). Pass it as `expectedSha` to any write tool except `create-note`, and the write only happens if the note is unchanged since that read; otherwise the result is `{conflict: true, reason, currentSha}` and nothing is written. `reason` is `sha-mismatch` (changed before the write), `raced` (changed during it), `missing` or, for `create-note` with `ifAbsent`, `exists`. Re-read and retry on a conflict.
 
 ### Directory Operations
 | Tool | Description |
@@ -332,6 +334,7 @@ obsidian-mcp-server/
 | `COMPACT_RESPONSES` | `false` | Enable minified response keys for 40-60% smaller responses |
 | `READ_OUTLINE_TOKENS` | `0` | When over 0, `read-note` and `read-multiple-notes` return an outline (frontmatter plus each heading with its token size) for notes larger than this many tokens (characters / 4), unless called with `full: true`. Agents then use `read-section`. 0 is off |
 | `SEARCH_VAULT_BUDGET_TOKENS` | `0` | When over 0, `search-vault` output is trimmed to about this many tokens: lines clipped at 300 characters, 5 matches per file, files beyond the budget omitted (`truncated`, `omittedFiles`, `hint`), and `contextLines` defaults to 1. Totals still describe the whole scan. 0 is off |
+| `ATOMIC_WRITES` | `false` | When `true`, every write stages its content, re-checks the note and renames it into place, even without `expectedSha`, so a concurrent save is reported as a conflict instead of overwritten. Writes then return the note's new `sha` |
 | `API_KEY` | *(none)* | API key for authentication. When set, requires a Bearer token (compared in constant time) |
 | `REQUIRE_TAILSCALE_LOGIN` | *(none)* | Optional. Require the `Tailscale-User-Login` header (set by `tailscale serve`) to equal this login. Only trustworthy when the server is reachable solely through `tailscale serve` on loopback |
 | `SSE_KEEPALIVE_SECONDS` | `30` | Seconds between `: ping` SSE comments on `GET /sse` streams; `0` disables. Some clients drop a stream that has carried no bytes for about five minutes and reconnect without sending `initialize` again, which loses the session's client name |
