@@ -110,11 +110,11 @@ export async function clickTotals(
     `WITH past AS (
        SELECT s.id, 1 - (s.query_embedding <=> $2::vector) AS cos
        FROM search_log s
-       WHERE s.collection = $1 AND s.query_embedding IS NOT NULL
+       WHERE s.collection = $1 AND s.learn AND s.query_embedding IS NOT NULL
          AND s.at >= now() - make_interval(days => $4)
      ), matched AS (
        SELECT DISTINCT p.id, p.cos, r.path
-       FROM past p JOIN note_reads r ON r.request_id = p.id AND r.collection = $1
+       FROM past p JOIN note_reads r ON r.request_id = p.id AND r.collection = $1 AND r.learn
        WHERE p.cos >= $3
      )
      SELECT d.id AS document_id, sum(m.cos)::float8 AS t

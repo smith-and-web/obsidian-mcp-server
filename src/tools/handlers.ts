@@ -60,6 +60,16 @@ export interface ToolArguments {
   strategy?: string;
   finding?: string;
   decision?: string;
+  expectedSha?: string;
+  ifAbsent?: boolean;
+}
+
+/** expectedSha, validated: undefined when absent, otherwise a lowercase sha256 hex digest. */
+function expectedShaOf(args: ToolArguments): { expectedSha?: string } {
+  if (args.expectedSha === undefined) return {};
+  if (typeof args.expectedSha !== 'string' || !/^[0-9a-fA-F]{64}$/.test(args.expectedSha))
+    throw new Error('Invalid expectedSha: expected a sha256 hex digest from a read tool');
+  return { expectedSha: args.expectedSha.toLowerCase() };
 }
 
 /**
@@ -97,9 +107,11 @@ export async function executeToolCall(
       return result;
     }
     case 'create-note':
-      return vaultManager.createNote(args.path!, args.content!);
+      return vaultManager.createNote(args.path!, args.content!, {
+        ifAbsent: args.ifAbsent === true,
+      });
     case 'edit-note':
-      return vaultManager.editNote(args.path!, args.content!);
+      return vaultManager.editNote(args.path!, args.content!, expectedShaOf(args));
     case 'delete-note':
       return vaultManager.deleteNote(args.path!, { confirm: args.confirm });
     case 'move-note':
@@ -109,6 +121,7 @@ export async function executeToolCall(
     case 'write-note':
       return vaultManager.writeNote(args.path!, args.content!, {
         mode: args.mode as 'overwrite' | 'append' | 'prepend' | undefined,
+        ...expectedShaOf(args),
       });
     case 'get-notes-info':
       return vaultManager.getNotesInfo(args.paths!);
@@ -129,16 +142,19 @@ export async function executeToolCall(
     case 'update-frontmatter':
       return vaultManager.updateFrontmatter(args.path!, args.updates!, {
         createIfMissing: args.createIfMissing,
+        ...expectedShaOf(args),
       });
 
     // Tag Operations
     case 'add-tags':
       return vaultManager.addTags(args.path!, args.tags!, {
         location: args.location as 'frontmatter' | 'inline',
+        ...expectedShaOf(args),
       });
     case 'remove-tags':
       return vaultManager.removeTags(args.path!, args.tags!, {
         location: args.location as 'frontmatter' | 'inline' | 'both',
+        ...expectedShaOf(args),
       });
     case 'list-tags':
       return vaultManager.listTags({ directory: args.directory, includeFiles: args.includeFiles });
@@ -192,13 +208,29 @@ export async function executeToolCall(
 
     // Section Operations
     case 'append-to-file':
-      return vaultManager.appendToFile(args.path!, args.content!);
+      return vaultManager.appendToFile(args.path!, args.content!, expectedShaOf(args));
     case 'append-to-section':
-      return vaultManager.appendToSection(args.path!, args.heading!, args.content!);
+      return vaultManager.appendToSection(
+        args.path!,
+        args.heading!,
+        args.content!,
+        expectedShaOf(args)
+      );
     case 'replace-section':
-      return vaultManager.replaceSection(args.path!, args.heading!, args.content!);
+      return vaultManager.replaceSection(
+        args.path!,
+        args.heading!,
+        args.content!,
+        expectedShaOf(args)
+      );
     case 'insert-at-marker':
-      return vaultManager.insertAtMarker(args.path!, args.marker!, args.content!, args.position);
+      return vaultManager.insertAtMarker(
+        args.path!,
+        args.marker!,
+        args.content!,
+        args.position,
+        expectedShaOf(args)
+      );
     case 'read-section': {
       const result = await vaultManager.readSection(args.path!, args.heading!);
       learn?.logReads(ctx, name, [args.path!], args.requestId ?? null);
@@ -215,6 +247,7 @@ export async function executeToolCall(
         wholeWord: args.wholeWord,
         recursive: args.recursive,
         dryRun: args.dryRun,
+        ...expectedShaOf(args),
       });
 
     // Semantic Search (optional)

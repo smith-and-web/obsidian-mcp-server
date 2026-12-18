@@ -32,6 +32,32 @@ export interface ChangeRow {
   afterSha: string;
   beforeText: string;
   revertedAt: Date | null;
+  /** Scoped key that made the change; null for maintenance. */
+  actor: string | null;
+  blockId: string | null;
+  insertedText: string | null;
+}
+/** One agent write, journalled by a scoped key's MCP call. */
+export interface AgentChangeInput {
+  actor: string;
+  class: string;
+  path: string;
+  /** '' for a create: the note did not exist. */
+  beforeSha: string;
+  beforeText: string;
+  afterSha: string;
+  blockId: string | null;
+  insertedText: string | null;
+  requestId: string | null;
+}
+export interface ChangeListing {
+  id: number;
+  at: Date;
+  class: string;
+  path: string;
+  actor: string | null;
+  blockId: string | null;
+  reverted: boolean;
 }
 export interface ClassState {
   class: string;
@@ -93,7 +119,7 @@ export class ApplyStore {
 
   async changesSince(at: Date): Promise<number> {
     const r = await this.pool.query(
-      'SELECT count(*)::int AS n FROM brain_changes WHERE collection=$1 AND at>$2',
+      'SELECT count(*)::int AS n FROM brain_changes WHERE collection=$1 AND actor IS NULL AND at>$2',
       [this.collection, at]
     );
     return r.rows[0].n;
@@ -145,7 +171,8 @@ export class ApplyStore {
   async change(id: number): Promise<ChangeRow | null> {
     const r = await this.pool.query(
       `SELECT id,at,class,path,finding_id AS "findingId",before_sha AS "beforeSha",after_sha AS "afterSha",
-        before_text AS "beforeText",reverted_at AS "revertedAt"
+        before_text AS "beforeText",reverted_at AS "revertedAt",actor,block_id AS "blockId",
+        inserted_text AS "insertedText"
       FROM brain_changes WHERE collection=$1 AND id=$2`,
       [this.collection, id]
     );
@@ -162,7 +189,8 @@ export class ApplyStore {
   async findingChanges(findingId: number): Promise<ChangeRow[]> {
     const r = await this.pool.query(
       `SELECT id,at,class,path,finding_id AS "findingId",before_sha AS "beforeSha",after_sha AS "afterSha",
-        before_text AS "beforeText",reverted_at AS "revertedAt"
+        before_text AS "beforeText",reverted_at AS "revertedAt",actor,block_id AS "blockId",
+        inserted_text AS "insertedText"
       FROM brain_changes WHERE collection=$1 AND finding_id=$2 ORDER BY id`,
       [this.collection, findingId]
     );
@@ -172,8 +200,9 @@ export class ApplyStore {
   async changesBetween(from: Date, to: Date): Promise<ChangeRow[]> {
     const r = await this.pool.query(
       `SELECT id,at,class,path,finding_id AS "findingId",before_sha AS "beforeSha",after_sha AS "afterSha",
-        '' AS "beforeText",reverted_at AS "revertedAt"
-      FROM brain_changes WHERE collection=$1 AND at>$2 AND at<=$3 ORDER BY id`,
+        '' AS "beforeText",reverted_at AS "revertedAt",actor,block_id AS "blockId",
+        NULL AS "insertedText"
+      FROM brain_changes WHERE collection=$1 AND actor IS NULL AND at>$2 AND at<=$3 ORDER BY id`,
       [this.collection, from, to]
     );
     return r.rows.map(row => this.changeRow(row));
@@ -201,6 +230,95 @@ export class ApplyStore {
     } finally {
       client.release();
     }
+  }
+
+  /**
+   * Journal an agent write and run `commit` (the vault write) inside the same transaction: the
+   * row is only kept if the write landed, and a write is only kept if the row committed (the
+   * caller rolls the file back when this throws after `commit` returned true).
+   * Returns the change id, or null when `commit` reported that nothing was written.
+   */
+  async recordAgentChange(
+    input: Omit<AgentChangeInput, 'afterSha' | 'beforeSha' | 'beforeText'>,
+    commit: () => Promise<{ beforeSha: string; beforeText: string; afterSha: string } | null>
+  ): Promise<number | null> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO change_classes(collection,class,graduable) VALUES($1,$2,false)
+        ON CONFLICT(collection,class) DO NOTHING`,
+        [this.collection, input.class]
+      );
+      const written = await commit();
+      if (!written) {
+        await client.query('ROLLBACK');
+        return null;
+      }
+      const r = await client.query(
+        `INSERT INTO brain_changes(collection,class,path,finding_id,before_sha,after_sha,before_text,
+          actor,block_id,inserted_text,request_id)
+        VALUES($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+        [
+          this.collection,
+          input.class,
+          input.path,
+          written.beforeSha,
+          written.afterSha,
+          written.beforeText,
+          input.actor,
+          input.blockId,
+          input.insertedText,
+          input.requestId,
+        ]
+      );
+      await client.query('COMMIT');
+      return Number(r.rows[0].id);
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // The connection failed: the transaction is gone with it.
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Agent writes by one key since `since` (the daily cap). Reverted writes still count. */
+  async agentChangesSince(actor: string, since: Date): Promise<number> {
+    const r = await this.pool.query(
+      'SELECT count(*)::int AS n FROM brain_changes WHERE collection=$1 AND actor=$2 AND at>$3',
+      [this.collection, actor, since]
+    );
+    return r.rows[0].n;
+  }
+
+  /** The ledger for the digest: newest first, optionally one actor or class. */
+  async listChanges(opts: {
+    since: Date;
+    actor?: string;
+    class?: string;
+    limit: number;
+  }): Promise<ChangeListing[]> {
+    const params: unknown[] = [this.collection, opts.since];
+    let where = 'collection=$1 AND at>$2';
+    if (opts.actor !== undefined) {
+      params.push(opts.actor);
+      where += ` AND actor=$${params.length}`;
+    }
+    if (opts.class !== undefined) {
+      params.push(opts.class);
+      where += ` AND class=$${params.length}`;
+    }
+    params.push(opts.limit);
+    const r = await this.pool.query(
+      `SELECT id,at,class,path,actor,block_id AS "blockId",reverted_at IS NOT NULL AS reverted
+      FROM brain_changes WHERE ${where} ORDER BY id DESC LIMIT $${params.length}`,
+      params
+    );
+    return r.rows.map(row => ({ ...row, id: Number(row.id) }));
   }
 
   async classStates(): Promise<ClassState[]> {

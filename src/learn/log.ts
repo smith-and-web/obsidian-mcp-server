@@ -6,6 +6,10 @@ import { isSensitive } from './redact.js';
 export interface CallContext {
   sessionId: string | null;
   clientName: string | null;
+  /** Who called: a scoped key's name, or 'full' for the main key. Null when unknown. */
+  actor?: string | null;
+  /** False for a scoped key with learn: false; its rows stay out of heat, trails and the report. */
+  learn?: boolean;
 }
 export const NO_CONTEXT: CallContext = { sessionId: null, clientName: null };
 export interface FeedbackInput {
@@ -169,7 +173,8 @@ export class LearnLog {
   sessionStarted(
     sessionId: string,
     client: { name?: string; version?: string } | undefined,
-    transport: SessionTransport = 'sse'
+    transport: SessionTransport = 'sse',
+    who: { actor?: string | null; learn?: boolean } = {}
   ): void {
     this.track(
       this.store.upsertSession({
@@ -177,6 +182,8 @@ export class LearnLog {
         transport,
         clientName: client?.name ?? null,
         clientVersion: client?.version ?? null,
+        ...(who.actor !== undefined ? { actor: who.actor } : {}),
+        ...(who.learn !== undefined ? { learn: who.learn } : {}),
       }),
       sessionId
     );

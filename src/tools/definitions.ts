@@ -3,6 +3,13 @@
  * Schema definitions for all available tools
  */
 
+export interface ToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface ToolDefinition {
   name: string;
   description: string;
@@ -11,7 +18,15 @@ export interface ToolDefinition {
     properties: Record<string, unknown>;
     required?: string[];
   };
+  annotations?: ToolAnnotations;
 }
+
+/** Optional on every write tool except create-note: the conditional-write guard. */
+const expectedSha = {
+  type: 'string',
+  description:
+    'sha256 returned by read-note, read-section, get-frontmatter or get-notes-info. When given, the write only happens if the note is unchanged since that read; otherwise the result is {conflict: true, reason, currentSha} and nothing is written. Re-read and retry on a conflict.',
+};
 
 export const toolDefinitions: ToolDefinition[] = [
   // ============================================
@@ -79,6 +94,11 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        ifAbsent: {
+          type: 'boolean',
+          description:
+            'Only create the note if it does not exist; an existing note is left alone and the result is {conflict: true, reason: "exists"}. Default false (overwrite).',
+        },
         path: { type: 'string', description: 'Path for the new note' },
         content: { type: 'string', description: 'Content of the note' },
       },
@@ -91,6 +111,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         content: { type: 'string', description: 'New content' },
       },
@@ -144,6 +165,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         content: { type: 'string', description: 'Content to write' },
         mode: {
@@ -249,6 +271,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         updates: {
           type: 'object',
@@ -273,6 +296,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         tags: {
           type: 'array',
@@ -295,6 +319,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         tags: {
           type: 'array',
@@ -446,6 +471,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         content: { type: 'string', description: 'Content to append' },
       },
@@ -459,6 +485,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         heading: {
           type: 'string',
@@ -476,6 +503,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         heading: {
           type: 'string',
@@ -493,6 +521,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to the note' },
         marker: { type: 'string', description: 'Text marker to find' },
         content: { type: 'string', description: 'Content to insert' },
@@ -555,6 +584,7 @@ export const toolDefinitions: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        expectedSha,
         path: { type: 'string', description: 'Path to file or directory' },
         find: { type: 'string', description: 'Text or regex pattern to find' },
         replace: { type: 'string', description: 'Replacement text' },
@@ -648,17 +678,119 @@ export const semanticToolDefinitions: ToolDefinition[] = [
 export function getToolDefinitions({
   semantic,
   learn = false,
+  ledger = false,
 }: {
   semantic: boolean;
   learn?: boolean;
+  /** The change ledger is available (DATABASE_URL): offer list-changes and undo-change. */
+  ledger?: boolean;
 }): ToolDefinition[] {
-  if (!semantic) return toolDefinitions;
+  const ledgerTools = ledger ? ledgerToolDefinitions : [];
+  if (!semantic) return ledgerTools.length ? [...toolDefinitions, ...ledgerTools] : toolDefinitions;
   return [
     ...toolDefinitions,
     ...semanticToolDefinitions,
     ...(learn ? [feedbackToolDefinition] : []),
     ...maintenanceToolDefinitions,
+    ...ledgerTools,
   ];
+}
+
+const ledgerToolDefinitions: ToolDefinition[] = [
+  {
+    name: 'list-changes',
+    description:
+      'List journalled vault changes (agent writes and maintenance auto-apply) since a time, newest first: id, time, class, path, actor, block id and whether it was reverted. Use it for a digest of what agents changed; undo one with undo-change.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: {
+          type: 'string',
+          description: 'ISO 8601 time; changes after it are listed (default: 24 hours ago)',
+        },
+        actor: { type: 'string', description: 'Only changes by this key name' },
+        class: { type: 'string', description: 'Only changes of this class, e.g. agent-log' },
+        limit: { type: 'number', description: 'Maximum rows (default: 100, max: 500)' },
+      },
+    },
+  },
+  {
+    name: 'undo-change',
+    description:
+      "Undo one journalled change by id. If the note is unchanged since, it is restored exactly. If it was edited since, an agent change is undone only by removing the agent's own block (when that block is still byte-identical); otherwise the undo is refused and nothing is written. An agent-created note is moved to _agent_trash, never deleted. Use dry: true to see what would happen.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        changeId: { type: 'number', description: 'Change id from list-changes or a write result' },
+        dry: { type: 'boolean', description: 'Report what would happen without writing' },
+      },
+      required: ['changeId'],
+    },
+  },
+];
+
+/** MCP tool annotations: a hint for clients that honour them, never a security boundary. */
+const READ_ONLY = new Set([
+  'read-note',
+  'read-multiple-notes',
+  'get-notes-info',
+  'list-vault',
+  'get-frontmatter',
+  'list-tags',
+  'find-notes-by-tag',
+  'search-missing-tag',
+  'audit-tags',
+  'search-vault',
+  'get-backlinks',
+  'find-broken-links',
+  'read-section',
+  'list-headings',
+  'semantic-search',
+  'similar-notes',
+  'index-status',
+  'recommend-notes',
+  'list-changes',
+]);
+/** Writes that can lose existing content (overwrite, delete, move, rewrite, undo). */
+const DESTRUCTIVE = new Set([
+  'create-note',
+  'edit-note',
+  'write-note',
+  'delete-note',
+  'move-note',
+  'delete-directory',
+  'rename-directory',
+  'update-frontmatter',
+  'remove-tags',
+  'replace-section',
+  'find-replace',
+  'undo-change',
+]);
+/** Calling these twice with the same arguments leaves the vault as calling once does. */
+const IDEMPOTENT = new Set([
+  'edit-note',
+  'delete-note',
+  'create-directory',
+  'update-frontmatter',
+  'add-tags',
+  'remove-tags',
+  'replace-section',
+  'reindex-note',
+  'maintenance-decision',
+]);
+
+function annotate(defs: ToolDefinition[]): void {
+  for (const d of defs) {
+    const readOnly = READ_ONLY.has(d.name);
+    d.annotations = readOnly
+      ? { readOnlyHint: true, openWorldHint: false }
+      : {
+          readOnlyHint: false,
+          destructiveHint: DESTRUCTIVE.has(d.name),
+          idempotentHint: IDEMPOTENT.has(d.name),
+          openWorldHint: false,
+        };
+  }
 }
 
 const feedbackToolDefinition: ToolDefinition = {
@@ -732,3 +864,9 @@ const maintenanceToolDefinitions: ToolDefinition[] = [
     },
   },
 ];
+
+annotate(toolDefinitions);
+annotate(semanticToolDefinitions);
+annotate([feedbackToolDefinition]);
+annotate(maintenanceToolDefinitions);
+annotate(ledgerToolDefinitions);

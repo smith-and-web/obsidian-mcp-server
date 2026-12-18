@@ -7,13 +7,24 @@ export async function confinedNotePath(
   relativePath: string,
   createParents = false
 ): Promise<string> {
+  if (!relativePath.endsWith('.md') || relativePath.includes('\\'))
+    throw new Error(`Path escapes vault: ${relativePath}`);
+  return confinedVaultPath(vaultPath, relativePath, createParents);
+}
+
+/**
+ * Like confinedNotePath, for any file in the vault (the MCP write tools accept any extension).
+ * Every existing ancestor is realpath-checked, so a symlinked directory cannot lead a write
+ * outside the vault, and a symlinked file is refused outright.
+ */
+export async function confinedVaultPath(
+  vaultPath: string,
+  relativePath: string,
+  createParents = false
+): Promise<string> {
   const root = path.resolve(vaultPath);
   const abs = path.resolve(root, relativePath);
-  if (
-    !relativePath.endsWith('.md') ||
-    relativePath.includes('\\') ||
-    !abs.startsWith(root + path.sep)
-  )
+  if (relativePath.includes('\0') || !abs.startsWith(root + path.sep))
     throw new Error(`Path escapes vault: ${relativePath}`);
   const realRoot = await fs.realpath(root);
   const inside = (p: string) => p === realRoot || p.startsWith(realRoot + path.sep);

@@ -8,16 +8,27 @@ export const sha = (text: string) => createHash('sha256').update(text).digest('h
 export type WriteResult = 'written' | 'raced' | 'missing';
 
 /**
- * Replace a note's content only if it still equals `expected`: stage a temp file next to it,
- * re-check size and mtime, then rename. Mirrors atomicFrontmatterEdit for whole-note edits.
+ * Commit `next` to `absPath` only if the file still holds `expected` (or, when `expected` is
+ * null, does not exist yet). Stages a temp file next to it with exclusive creation, re-checks
+ * size and mtime, re-runs `recheck` (path confinement), then renames over the note. The content
+ * comparison is what decides; mtime only narrows the window between the last check and the
+ * rename, which matters on network mounts where mtime is coarse.
  */
-export async function replaceIfUnchanged(
-  vaultPath: string,
-  rel: string,
-  expected: string,
-  next: string
+export async function commitFile(
+  absPath: string,
+  expected: string | null,
+  next: string,
+  recheck: () => Promise<unknown> = async () => undefined
 ): Promise<WriteResult> {
-  const absPath = await confinedNotePath(vaultPath, rel);
+  if (expected === null) {
+    try {
+      await fs.writeFile(absPath, next, { encoding: 'utf8', flag: 'wx' });
+      return 'written';
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') return 'raced';
+      throw err;
+    }
+  }
   let stat;
   let current: string;
   try {
@@ -35,7 +46,7 @@ export async function replaceIfUnchanged(
     staged = true;
     const again = await fs.stat(absPath);
     if (again.mtimeMs !== stat.mtimeMs || again.size !== stat.size) return 'raced';
-    await confinedNotePath(vaultPath, rel);
+    await recheck();
     await fs.rename(temp, absPath);
     staged = false;
     return 'written';
@@ -46,4 +57,18 @@ export async function replaceIfUnchanged(
   } finally {
     if (staged) await fs.rm(temp, { force: true });
   }
+}
+
+/**
+ * Replace a note's content only if it still equals `expected`: stage a temp file next to it,
+ * re-check size and mtime, then rename. Mirrors atomicFrontmatterEdit for whole-note edits.
+ */
+export async function replaceIfUnchanged(
+  vaultPath: string,
+  rel: string,
+  expected: string,
+  next: string
+): Promise<WriteResult> {
+  const absPath = await confinedNotePath(vaultPath, rel);
+  return commitFile(absPath, expected, next, () => confinedNotePath(vaultPath, rel));
 }

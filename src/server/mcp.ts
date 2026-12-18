@@ -7,11 +7,16 @@ import { randomUUID } from 'crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { getToolDefinitions, executeToolCall } from '../tools/index.js';
+import { getToolDefinitions } from '../tools/index.js';
 import type { VaultManager } from '../vault/VaultManager.js';
 import type { SearchService } from '../index/SearchService.js';
 import type { CallContext, LearnLog } from '../learn/log.js';
 import type { Request, Response } from 'express';
+import { FULL, type Principal } from '../agent/keys.js';
+import { scopeDefinitions } from '../agent/scope.js';
+import { callTool, type ToolRuntime } from '../agent/tools.js';
+import { readAgentConfig, type AgentDeps } from '../agent/writes.js';
+import { principalOfResponse } from './middleware.js';
 
 const serverVersion = JSON.parse(
   fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
@@ -49,10 +54,38 @@ export function createMCPServer(
   search: SearchService | null = null,
   instructions?: string,
   learn: LearnLog | null = null,
-  options: { keepaliveSeconds?: number } = {}
+  options: { keepaliveSeconds?: number; agent?: AgentDeps } = {}
 ): MCPServerHandlers {
   const keepaliveMs = (options.keepaliveSeconds ?? 0) * 1000;
-  const toolDefinitions = getToolDefinitions({ semantic: search !== null, learn: learn !== null });
+  const agent: AgentDeps = options.agent ?? {
+    vault: vaultManager,
+    vaultPath: '',
+    ledger: null,
+    config: readAgentConfig({}),
+  };
+  const toolDefinitions = getToolDefinitions({
+    semantic: search !== null,
+    learn: learn !== null,
+    ledger: agent.ledger !== null,
+  });
+  const runtime: ToolRuntime = {
+    vault: vaultManager,
+    search,
+    learn,
+    agent,
+    offered: toolDefinitions.map(t => t.name),
+  };
+  /** The tool list a principal sees (all tools when no auth middleware ran). */
+  const toolsFor = (principal: Principal | undefined) =>
+    scopeDefinitions(toolDefinitions, principal ?? FULL);
+  /**
+   * Who is calling, for the learn log. Added only when the auth middleware resolved a principal,
+   * so calls made without it log exactly as before 1.19.
+   */
+  const who = (principal: Principal | undefined): Partial<CallContext> =>
+    principal ? { actor: principal.name, learn: principal.key?.learn ?? true } : {};
+  // SSE sessions keep the principal they connected with; /message posts must present the same.
+  const sessionPrincipals = new Map<string, Principal | undefined>();
   // Track active SSE transports by sessionId so /message POSTs can be routed
   // back to the correct stream. Required by the standard MCP-over-SSE flow:
   // the SSE stream emits an `endpoint` event pointing at /message?sessionId=...,
@@ -97,11 +130,14 @@ export function createMCPServer(
    */
   async function handleSSEConnection(req: Request, res: Response): Promise<void> {
     const transport = new SSEServerTransport('/message', res);
+    const principal = principalOfResponse(res);
     transports.set(transport.sessionId, transport);
+    sessionPrincipals.set(transport.sessionId, principal);
     let keepalive: NodeJS.Timeout | undefined;
     req.on('close', () => {
       clearInterval(keepalive);
       transports.delete(transport.sessionId);
+      sessionPrincipals.delete(transport.sessionId);
       learn?.sessionClosed(transport.sessionId);
       clientNames.delete(transport.sessionId);
     });
@@ -120,23 +156,23 @@ export function createMCPServer(
     );
 
     // Register tool list handler
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolDefinitions }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolsFor(principal) }));
 
     // Register tool execution handler
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
 
       try {
-        const result = await executeToolCall(
+        const result = await callTool(
           name,
           args as Record<string, unknown>,
-          vaultManager,
-          search,
+          principal,
           {
             sessionId: extra.sessionId ?? null,
             clientName: clientNames.get(extra.sessionId ?? '') ?? null,
+            ...who(principal),
           },
-          learn
+          runtime
         );
         return {
           content: [
@@ -162,7 +198,8 @@ export function createMCPServer(
     server.oninitialized = () => {
       const v = server.getClientVersion();
       clientNames.set(transport.sessionId, v?.name ?? null);
-      learn?.sessionStarted(transport.sessionId, v);
+      if (principal) learn?.sessionStarted(transport.sessionId, v, 'sse', who(principal));
+      else learn?.sessionStarted(transport.sessionId, v);
     };
     await server.connect(transport);
     if (keepaliveMs > 0) {
@@ -191,6 +228,13 @@ export function createMCPServer(
       res.status(404).json({ error: `No active SSE session for ${sessionId}` });
       return;
     }
+    // A session belongs to the key that opened it: another key cannot drive it.
+    const opened = sessionPrincipals.get(sessionId);
+    const presented = principalOfResponse(res);
+    if (opened && presented && opened.name !== presented.name) {
+      res.status(403).json({ error: 'This session belongs to a different key' });
+      return;
+    }
     // Pass parsed body since global express.json() already consumed the stream.
     await transport.handlePostMessage(req, res, req.body);
   }
@@ -200,6 +244,7 @@ export function createMCPServer(
    */
   async function handlePostRequest(req: Request, res: Response): Promise<Response | void> {
     const { method, id, params } = req.body as MCPRequest;
+    const principal = principalOfResponse(res);
 
     // A message without an id is a notification (or a client's response): Streamable HTTP
     // answers it with 202 and no body. A JSON-RPC body here reads as a second reply to the
@@ -213,7 +258,8 @@ export function createMCPServer(
       const clientInfo = params?.clientInfo;
       if (clientInfo?.name !== PROBE_CLIENT) {
         rememberPostSession(sessionId, clientInfo?.name ?? null);
-        learn?.sessionStarted(sessionId, clientInfo, 'post');
+        if (principal) learn?.sessionStarted(sessionId, clientInfo, 'post', who(principal));
+        else learn?.sessionStarted(sessionId, clientInfo, 'post');
       }
       res.setHeader(SESSION_HEADER, sessionId);
       return res.json({
@@ -238,7 +284,7 @@ export function createMCPServer(
         jsonrpc: '2.0',
         id,
         result: {
-          tools: toolDefinitions,
+          tools: toolsFor(principal),
         },
       });
     }
@@ -247,13 +293,12 @@ export function createMCPServer(
       const { name, arguments: args } = params!;
 
       try {
-        const result = await executeToolCall(
+        const result = await callTool(
           name,
           args,
-          vaultManager,
-          search,
-          await postContext(req),
-          learn
+          principal,
+          { ...(await postContext(req)), ...who(principal) },
+          runtime
         );
         return res.json({
           jsonrpc: '2.0',

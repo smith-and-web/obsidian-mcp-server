@@ -203,13 +203,17 @@ Or connect directly to the SSE endpoint at `http://localhost:3001/sse` if the cl
 |------|-------------|
 | `read-note` | Read note contents (supports `frontmatterOnly` for efficiency) |
 | `read-multiple-notes` | Batch read multiple notes |
-| `create-note` | Create a new note |
+| `create-note` | Create a new note (`ifAbsent: true` refuses to overwrite an existing one) |
 | `edit-note` | Replace note contents |
 | `write-note` | Write with modes: overwrite, append, or prepend |
 | `delete-note` | Delete a note (requires confirmation) |
 | `move-note` | Move/rename a note |
 | `duplicate-note` | Copy a note to a new location |
 | `get-notes-info` | Get file metadata without reading content |
+
+**Change ledger** (when `DATABASE_URL` is set): `list-changes` lists journalled changes (agent writes, maintenance auto-apply) and `undo-change` undoes one without overwriting later edits.
+
+**Conditional writes.** Read tools return `sha` (sha256 of the whole note). Pass it as `expectedSha` to any write tool except `create-note`, and the write only happens if the note is unchanged since that read; otherwise the result is `{conflict: true, reason, currentSha}` and nothing is written. `reason` is `sha-mismatch` (changed before the write), `raced` (changed during it), `missing` or, for `create-note` with `ifAbsent`, `exists`. Re-read and retry on a conflict.
 
 ### Directory Operations
 | Tool | Description |
@@ -332,6 +336,12 @@ obsidian-mcp-server/
 | `COMPACT_RESPONSES` | `false` | Enable minified response keys for 40-60% smaller responses |
 | `READ_OUTLINE_TOKENS` | `0` | When over 0, `read-note` and `read-multiple-notes` return an outline (frontmatter plus each heading with its token size) for notes larger than this many tokens (characters / 4), unless called with `full: true`. Agents then use `read-section`. 0 is off |
 | `SEARCH_VAULT_BUDGET_TOKENS` | `0` | When over 0, `search-vault` output is trimmed to about this many tokens: lines clipped at 300 characters, 5 matches per file, files beyond the budget omitted (`truncated`, `omittedFiles`, `hint`), and `contextLines` defaults to 1. Totals still describe the whole scan. 0 is off |
+| `ATOMIC_WRITES` | `false` | When `true`, every write stages its content, re-checks the note and renames it into place, even without `expectedSha`, so a concurrent save is reported as a conflict instead of overwritten. Writes then return the note's new `sha` |
+| `SCOPED_KEYS_FILE` | *(none)* | Optional. JSON list of scoped keys (see [Scoped keys](#scoped-keys-and-agent-writes)). A missing or invalid file is a startup error |
+| `AGENT_WRITES` | `false` | `true` lets agent-scope keys write. Anything else refuses every agent write |
+| `AGENT_WRITES_FLAG_FILE` | *(none)* | Required for agent writes. While this file exists (or cannot be checked), agent writes are frozen. Create it to stop them without a restart |
+| `AGENT_MIN_AGE_MINUTES` | `15` | Agent writes leave notes modified more recently than this alone |
+| `AGENT_DAILY_CAP` | `30` | Agent writes allowed per key in any 24 hours |
 | `API_KEY` | *(none)* | API key for authentication. When set, requires a Bearer token (compared in constant time) |
 | `REQUIRE_TAILSCALE_LOGIN` | *(none)* | Optional. Require the `Tailscale-User-Login` header (set by `tailscale serve`) to equal this login. Only trustworthy when the server is reachable solely through `tailscale serve` on loopback |
 | `SSE_KEEPALIVE_SECONDS` | `30` | Seconds between `: ping` SSE comments on `GET /sse` streams; `0` disables. Some clients drop a stream that has carried no bytes for about five minutes and reconnect without sending `initialize` again, which loses the session's client name |
@@ -577,6 +587,7 @@ services:
 | `/sse` | GET | SSE endpoint for MCP |
 | `/sse` | POST | Direct MCP protocol calls |
 | `/message` | POST | SSE transport messages |
+| `/api/related`, `/api/graph` | GET | Obsidian plugin data (main key only) |
 
 ## Authentication
 
@@ -613,6 +624,29 @@ The `?api_key=` query parameter was **removed in 1.6.0** (it ends up in access l
 ### Tailscale login (optional second factor)
 
 Behind `tailscale serve` on loopback, set `REQUIRE_TAILSCALE_LOGIN=you@example.com`. Requests then also need the `Tailscale-User-Login` header that serve adds for tailnet users; anything else gets `403`. Do not rely on this if the port is reachable any other way, because the header can be forged by a direct client.
+
+### Scoped keys and agent writes
+
+`SCOPED_KEYS_FILE` gives other clients (agents, a recall hook) their own keys with less than full access. The file holds each key's sha256, never the key:
+
+```json
+[
+  { "name": "recall", "sha256": "<sha256 of the key>", "scope": "read",
+    "allow": ["Projects/", "Reference/"], "deny": ["Reference/Private/"], "learn": false },
+  { "name": "agent", "sha256": "<sha256 of the key>", "scope": "agent",
+    "allow": ["Projects/", "Inbox/", "Reference/"],
+    "changeClasses": ["agent-log", "agent-ref", "agent-inbox"],
+    "createPrefixes": ["Inbox/", "Reference/"], "appendHeading": "## Agent log",
+    "frontmatterKeys": ["status"] }
+]
+```
+
+Hash a key with `printf %s "$KEY" | sha256sum`. Fields: `allow` and `deny` are vault path prefixes (`""` allows everything); `tools` narrows the tool set (and is the only way to give a scoped key `search-feedback`); `learn: false` keeps the key's reads and searches out of heat, trails and the learn report.
+
+- **Read scope** gets read tools only. Paths outside its prefixes are refused, and results (search hits, backlinks, tags, listings) are filtered.
+- **Agent scope** also gets `create-note` (never over an existing note), `append-to-section` (only under `appendHeading`, text ending in a block id `^id`), `update-frontmatter` (only `frontmatterKeys`), `list-changes` and `undo-change`, all needing a `changeClass`. The server enforces every rule: see the 1.19.0 CHANGELOG entry for the full list. Agent writes need `AGENT_WRITES=true`, `AGENT_WRITES_FLAG_FILE`, `DATABASE_URL` (the change ledger) and a guard patterns file (`MAINTAIN_GUARD_PATTERNS_FILE` or `LEARN_REDACT_PATTERNS_FILE`).
+- Every agent write is journalled in `brain_changes`; `list-changes` lists them and `undo-change` (or `node dist/undo.js <id>`) undoes one without overwriting later edits.
+- Delete, move, rename, duplicate, overwrite, find-replace and the directory tools are never available to a scoped key. `/api/related` and `/api/graph` need the main key.
 
 ### Client Configuration with API Key
 
