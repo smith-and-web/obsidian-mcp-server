@@ -48,7 +48,34 @@ export interface ReadMultipleNotesResult {
 /** Conditional write: only commit if the note's current sha256 equals this. */
 export interface ConditionalWriteOptions {
   expectedSha?: string;
+  /** Server-side policy for a scoped key's write (never set from tool arguments). */
+  guard?: WriteGuard;
 }
+
+/**
+ * Policy and journal for a scoped agent write. `vet` sees the exact bytes before and after
+ * and returns a reason to refuse (nothing is written). `journal` wraps the commit: it runs the
+ * write and records it, and returns the change id, or null when the write did not happen. If
+ * it throws after the write landed, the write is rolled back.
+ */
+export interface WriteGuard {
+  vet(before: string | null, next: string): Promise<string | null>;
+  journal(
+    before: string | null,
+    next: string,
+    commit: () => Promise<boolean>
+  ): Promise<number | null>;
+}
+
+/** Returned when a scoped key's write breaks its policy. Nothing was written. */
+export interface WriteRefused {
+  path: string;
+  refused: true;
+  reason: string;
+}
+
+/** A write that did not happen: a conflict, or a scoped key's policy refusal. */
+export type WriteStop = WriteConflict | WriteRefused;
 
 /**
  * Returned instead of a write result when nothing was written: the note no longer matches

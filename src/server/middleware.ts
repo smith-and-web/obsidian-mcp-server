@@ -4,6 +4,13 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
+import {
+  FULL,
+  matchScopedKey,
+  principalOf,
+  type Principal,
+  type ScopedKey,
+} from '../agent/keys.js';
 
 export interface CorsOptions {
   origin?: string;
@@ -43,6 +50,13 @@ export interface AuthOptions {
    * it is only trustworthy when the server listens on loopback behind `tailscale serve`.
    */
   requireTailscaleLogin?: string;
+  /** Scoped keys (SCOPED_KEYS_FILE): a bearer matching one gets that key's scope. */
+  scopedKeys?: ScopedKey[];
+}
+
+/** The principal the auth middleware resolved for this request (full when auth is off). */
+export function principalOfResponse(res: Response): Principal | undefined {
+  return (res.locals as { principal?: Principal } | undefined)?.principal;
 }
 
 /** Constant-time string comparison (digests first, so lengths do not leak). */
@@ -63,7 +77,11 @@ function safeEqual(a: string, b: string): boolean {
  * removed in 1.6.0 because it lands the secret in access logs and client history.
  */
 export function authMiddleware(options: AuthOptions) {
-  const { apiKey, requireTailscaleLogin } = options;
+  const { apiKey, requireTailscaleLogin, scopedKeys = [] } = options;
+  const grant = (res: Response, principal: Principal) => {
+    res.locals = res.locals ?? {};
+    (res.locals as { principal?: Principal }).principal = principal;
+  };
 
   return (req: Request, res: Response, next: NextFunction): void => {
     if (requireTailscaleLogin) {
@@ -78,24 +96,49 @@ export function authMiddleware(options: AuthOptions) {
       }
     }
 
-    // If no API key is configured, skip the key check
-    if (!apiKey) {
+    const authHeader = req.headers.authorization;
+    const [scheme, token] = authHeader ? authHeader.split(' ') : [];
+    const bearer = scheme?.toLowerCase() === 'bearer' && token !== undefined ? token : undefined;
+
+    // A scoped key gets its scope, even when no API_KEY is set.
+    const scoped = bearer !== undefined ? matchScopedKey(bearer, scopedKeys) : null;
+    if (scoped) {
+      grant(res, principalOf(scoped));
       next();
       return;
     }
 
-    const authHeader = req.headers.authorization;
-    if (authHeader) {
-      const [scheme, token] = authHeader.split(' ');
-      if (scheme?.toLowerCase() === 'bearer' && token !== undefined && safeEqual(token, apiKey)) {
-        next();
-        return;
-      }
+    // If no API key is configured, skip the key check
+    if (!apiKey) {
+      grant(res, FULL);
+      next();
+      return;
+    }
+
+    if (bearer !== undefined && safeEqual(bearer, apiKey)) {
+      grant(res, FULL);
+      next();
+      return;
     }
 
     res.status(401).json({
       error: 'Unauthorized',
       message: 'Valid API key required. Provide it via the Authorization header (Bearer token).',
     });
+  };
+}
+
+/**
+ * Only the main key (or no auth): for HTTP routes that return vault-wide data without scope
+ * filtering, such as the Obsidian plugin's /api endpoints.
+ */
+export function fullScopeOnly() {
+  return (_req: Request, res: Response, next: NextFunction): void => {
+    const principal = principalOfResponse(res);
+    if (principal && principal.scope !== 'full') {
+      res.status(403).json({ error: 'Forbidden', message: 'This endpoint needs the main key.' });
+      return;
+    }
+    next();
   };
 }

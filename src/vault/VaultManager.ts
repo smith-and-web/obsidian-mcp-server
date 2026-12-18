@@ -23,6 +23,9 @@ import type {
   WriteNoteOptions,
   WriteNoteResult,
   WriteConflict,
+  WriteRefused,
+  WriteStop,
+  WriteGuard,
   CreateNoteOptions,
   ConditionalWriteOptions,
   DeleteNoteOptions,
@@ -75,6 +78,12 @@ import { commitFile, sha } from '../maintain/write.js';
 interface WriteTarget {
   abs: string;
   before: string | null;
+}
+
+/** A write that happened: the new sha, and the ledger id when a guard journalled it. */
+interface Committed {
+  sha: string;
+  changeId?: number;
 }
 
 export class VaultManager {
@@ -154,20 +163,64 @@ export class VaultManager {
     target: WriteTarget,
     next: string,
     opts: ConditionalWriteOptions
-  ): Promise<{ sha: string } | WriteConflict> {
+  ): Promise<Committed | WriteStop> {
+    if (opts.guard) return this._guardedCommit(notePath, target, next, opts.guard);
     if (opts.expectedSha === undefined && !this.atomicWrites) {
       await fs.writeFile(target.abs, next, 'utf-8');
       return { sha: sha(next) };
     }
+    return this._atomicCommit(notePath, target, next);
+  }
+
+  private async _atomicCommit(
+    notePath: string,
+    target: WriteTarget,
+    next: string
+  ): Promise<Committed | WriteConflict> {
     const result = await commitFile(target.abs, target.before, next, () =>
       this._writePath(notePath)
     );
     if (result === 'written') return { sha: sha(next) };
-    return this._conflict(
-      notePath,
-      result === 'missing' ? 'missing' : 'raced',
-      await this._readOrNull(target.abs)
-    );
+    const reason = target.before === null ? 'exists' : result === 'missing' ? 'missing' : 'raced';
+    return this._conflict(notePath, reason, await this._readOrNull(target.abs));
+  }
+
+  /**
+   * A scoped key's write: vetted on the exact bytes, committed atomically, and journalled in
+   * the same step. A journal failure after the write landed rolls the note back.
+   */
+  private async _guardedCommit(
+    notePath: string,
+    target: WriteTarget,
+    next: string,
+    guard: WriteGuard
+  ): Promise<Committed | WriteStop> {
+    const reason = await guard.vet(target.before, next);
+    if (reason) return { path: notePath, refused: true, reason };
+    let outcome: Committed | WriteConflict | null = null;
+    let changeId: number | null;
+    try {
+      changeId = await guard.journal(target.before, next, async () => {
+        outcome = await this._atomicCommit(notePath, target, next);
+        return !VaultManager.isConflict(outcome);
+      });
+    } catch (err) {
+      if (outcome && !VaultManager.isConflict(outcome)) await this._rollBack(target, next);
+      throw err;
+    }
+    const done = outcome as Committed | WriteConflict | null;
+    if (!done) throw new Error('write guard did not run the commit');
+    if (VaultManager.isConflict(done)) return done;
+    return changeId === null ? done : { ...done, changeId };
+  }
+
+  /** Undo a just-committed guarded write whose journal entry failed. */
+  private async _rollBack(target: WriteTarget, next: string): Promise<void> {
+    if (target.before !== null) {
+      await commitFile(target.abs, next, target.before);
+      return;
+    }
+    if ((await this._readOrNull(target.abs)) === next) await fs.rm(target.abs, { force: true });
   }
 
   /** A file's content, or null when it cannot be read (for a conflict's currentSha). */
@@ -183,14 +236,30 @@ export class VaultManager {
    * The new sha for a write result. Only conditional writes report it, so unconditional writes
    * keep their pre-1.19 result shape.
    */
-  private _shaOut(opts: ConditionalWriteOptions, newSha: string): { sha?: string } {
-    return opts.expectedSha !== undefined || this.atomicWrites ? { sha: newSha } : {};
+  private _shaOut(
+    opts: ConditionalWriteOptions,
+    committed: Committed
+  ): { sha?: string; changeId?: number } {
+    return {
+      ...(opts.expectedSha !== undefined || this.atomicWrites || opts.guard
+        ? { sha: committed.sha }
+        : {}),
+      ...(committed.changeId !== undefined ? { changeId: committed.changeId } : {}),
+    };
   }
 
   /** Whether a value returned by a write method is a conflict (nothing was written). */
   static isConflict(value: unknown): value is WriteConflict {
     return (
       typeof value === 'object' && value !== null && (value as WriteConflict).conflict === true
+    );
+  }
+
+  /** Whether a write method returned without writing: a conflict or a policy refusal. */
+  static stopped(value: unknown): value is WriteStop {
+    return (
+      VaultManager.isConflict(value) ||
+      (typeof value === 'object' && value !== null && (value as WriteRefused).refused === true)
     );
   }
 
@@ -361,9 +430,19 @@ export class VaultManager {
   async createNote(
     notePath: string,
     content: string,
-    options: CreateNoteOptions = {}
-  ): Promise<{ path: string; created: boolean; sha?: string } | WriteConflict> {
+    options: CreateNoteOptions & { guard?: WriteGuard } = {}
+  ): Promise<{ path: string; created: boolean; sha?: string; changeId?: number } | WriteStop> {
     const fullPath = await this._writePath(notePath, true);
+    if (options.guard) {
+      const committed = await this._commit(
+        notePath,
+        { abs: fullPath, before: null },
+        content,
+        options
+      );
+      if (VaultManager.stopped(committed)) return committed;
+      return { path: notePath, created: true, ...this._shaOut(options, committed) };
+    }
     if (options.ifAbsent) {
       if ((await commitFile(fullPath, null, content)) !== 'written')
         return this._conflict(notePath, 'exists', await this._readOrNull(fullPath));
@@ -378,12 +457,12 @@ export class VaultManager {
     notePath: string,
     content: string,
     options: ConditionalWriteOptions = {}
-  ): Promise<{ path: string; updated: boolean; sha?: string } | WriteConflict> {
+  ): Promise<{ path: string; updated: boolean; sha?: string } | WriteStop> {
     const target = await this._readForWrite(notePath, { ...options, allowMissing: true });
     if (VaultManager.isConflict(target)) return target;
     const committed = await this._commit(notePath, target, content, options);
-    if (VaultManager.isConflict(committed)) return committed;
-    return { path: notePath, updated: true, ...this._shaOut(options, committed.sha) };
+    if (VaultManager.stopped(committed)) return committed;
+    return { path: notePath, updated: true, ...this._shaOut(options, committed) };
   }
 
   async deleteNote(notePath: string, options: DeleteNoteOptions = {}): Promise<DeleteNoteResult> {
@@ -445,7 +524,7 @@ export class VaultManager {
     notePath: string,
     content: string,
     options: WriteNoteOptions = {}
-  ): Promise<WriteNoteResult | WriteConflict> {
+  ): Promise<WriteNoteResult | WriteStop> {
     const { mode = 'overwrite', expectedSha } = options;
     const conditional = expectedSha !== undefined || this.atomicWrites;
 
@@ -471,12 +550,12 @@ export class VaultManager {
           ? content + before
           : content;
     const committed = await this._commit(notePath, target, next, { expectedSha });
-    if (VaultManager.isConflict(committed)) return committed;
+    if (VaultManager.stopped(committed)) return committed;
     return this._compact({
       path: notePath,
       mode: effective,
       written: true,
-      ...this._shaOut({ expectedSha }, committed.sha),
+      ...this._shaOut({ expectedSha }, committed),
     });
   }
 
@@ -640,7 +719,7 @@ export class VaultManager {
     notePath: string,
     updates: Frontmatter,
     options: UpdateFrontmatterOptions = {}
-  ): Promise<UpdateFrontmatterResult | WriteConflict> {
+  ): Promise<UpdateFrontmatterResult | WriteStop> {
     const { createIfMissing = true, expectedSha } = options;
     const target = await this._readForWrite(notePath, { expectedSha });
     if (VaultManager.isConflict(target)) return target;
@@ -659,14 +738,14 @@ export class VaultManager {
       throw new Error(`No frontmatter found in ${notePath} and createIfMissing is false`);
     }
 
-    const committed = await this._commit(notePath, target, edited.content, { expectedSha });
-    if (VaultManager.isConflict(committed)) return committed;
+    const committed = await this._commit(notePath, target, edited.content, options);
+    if (VaultManager.stopped(committed)) return committed;
 
     return {
       path: notePath,
       updated: true,
       frontmatter: edited.frontmatter,
-      ...this._shaOut({ expectedSha }, committed.sha),
+      ...this._shaOut(options, committed),
     };
   }
 
@@ -678,7 +757,7 @@ export class VaultManager {
     notePath: string,
     tags: string[],
     options: AddTagsOptions = {}
-  ): Promise<TagResult | WriteConflict> {
+  ): Promise<TagResult | WriteStop> {
     const { location = 'frontmatter', expectedSha } = options;
     const target = await this._readForWrite(notePath, { expectedSha });
     if (VaultManager.isConflict(target)) return target;
@@ -700,26 +779,26 @@ export class VaultManager {
       const newContent = edited!.content;
 
       const committed = await this._commit(notePath, target, newContent, { expectedSha });
-      if (VaultManager.isConflict(committed)) return committed;
+      if (VaultManager.stopped(committed)) return committed;
       return {
         path: notePath,
         tags: tagsToAdd,
         added: tagsToAdd,
         location: 'frontmatter',
-        ...this._shaOut({ expectedSha }, committed.sha),
+        ...this._shaOut({ expectedSha }, committed),
       };
     } else {
       const tagString = tags.map(t => `#${t}`).join(' ');
       content += `\n\n${tagString}`;
 
       const committed = await this._commit(notePath, target, content, { expectedSha });
-      if (VaultManager.isConflict(committed)) return committed;
+      if (VaultManager.stopped(committed)) return committed;
       return {
         path: notePath,
         tags,
         added: tags,
         location: 'inline',
-        ...this._shaOut({ expectedSha }, committed.sha),
+        ...this._shaOut({ expectedSha }, committed),
       };
     }
   }
@@ -728,7 +807,7 @@ export class VaultManager {
     notePath: string,
     tags: string[],
     options: RemoveTagsOptions = {}
-  ): Promise<(TagResult & { removedFrom: string[] }) | WriteConflict> {
+  ): Promise<(TagResult & { removedFrom: string[] }) | WriteStop> {
     const { location = 'both', expectedSha } = options;
     const target = await this._readForWrite(notePath, { expectedSha });
     if (VaultManager.isConflict(target)) return target;
@@ -775,13 +854,13 @@ export class VaultManager {
     }
 
     const committed = await this._commit(notePath, target, content, { expectedSha });
-    if (VaultManager.isConflict(committed)) return committed;
+    if (VaultManager.stopped(committed)) return committed;
     return {
       path: notePath,
       tags,
       removed: tags,
       removedFrom,
-      ...this._shaOut({ expectedSha }, committed.sha),
+      ...this._shaOut({ expectedSha }, committed),
     };
   }
 
@@ -1488,7 +1567,7 @@ export class VaultManager {
     notePath: string,
     content: string,
     options: ConditionalWriteOptions = {}
-  ): Promise<AppendResult | WriteConflict> {
+  ): Promise<AppendResult | WriteStop> {
     if (options.expectedSha === undefined && !this.atomicWrites) {
       const fullPath = await this._writePath(notePath);
       await fs.appendFile(fullPath, '\n' + content, 'utf-8');
@@ -1498,8 +1577,8 @@ export class VaultManager {
     if (VaultManager.isConflict(target)) return target;
     const next = (target.before ?? '') + '\n' + content;
     const committed = await this._commit(notePath, target, next, options);
-    if (VaultManager.isConflict(committed)) return committed;
-    return { path: notePath, appended: true, ...this._shaOut(options, committed.sha) };
+    if (VaultManager.stopped(committed)) return committed;
+    return { path: notePath, appended: true, ...this._shaOut(options, committed) };
   }
 
   /** Read a note, rewrite one section with `edit`, and commit it (unchanged notes are not written). */
@@ -1507,7 +1586,7 @@ export class VaultManager {
     notePath: string,
     options: ConditionalWriteOptions,
     edit: (content: string) => string
-  ): Promise<{ sha: string } | WriteConflict> {
+  ): Promise<Committed | WriteStop> {
     const target = await this._readForWrite(notePath, options);
     if (VaultManager.isConflict(target)) return target;
     const updated = edit(target.before!);
@@ -1515,22 +1594,36 @@ export class VaultManager {
     return this._commit(notePath, target, updated, options);
   }
 
+  /**
+   * Append under a heading. With createHeading, a literal heading (`## Agent log`) that the note
+   * does not have yet is added at the end of the note with the content under it.
+   */
   async appendToSection(
     notePath: string,
     heading: string,
     content: string,
-    options: ConditionalWriteOptions = {}
-  ): Promise<SectionResult | WriteConflict> {
-    const committed = await this._editSection(notePath, options, fileContent =>
-      writeSection(
+    options: ConditionalWriteOptions & { createHeading?: boolean } = {}
+  ): Promise<SectionResult | WriteStop> {
+    const committed = await this._editSection(notePath, options, fileContent => {
+      const literal = heading.trim();
+      if (
+        options.createHeading &&
+        !markdownHeadings(fileContent).some(h => h.heading.trim() === literal)
+      ) {
+        const eol = fileContent.match(/\r?\n/)?.[0] ?? '\n';
+        const body = fileContent.replace(/(?:\r?\n[ \t]*)+$/, '');
+        const block = content.replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, '');
+        return `${body}${body ? eol + eol : ''}${literal}${eol}${block.replace(/\r?\n/g, eol)}${eol}`;
+      }
+      return writeSection(
         fileContent,
         sectionRange(fileContent, heading, notePath, 'write'),
         content,
         'append'
-      )
-    );
-    if (VaultManager.isConflict(committed)) return committed;
-    return { path: notePath, heading, appended: true, ...this._shaOut(options, committed.sha) };
+      );
+    });
+    if (VaultManager.stopped(committed)) return committed;
+    return { path: notePath, heading, appended: true, ...this._shaOut(options, committed) };
   }
 
   async replaceSection(
@@ -1538,7 +1631,7 @@ export class VaultManager {
     heading: string,
     newContent: string,
     options: ConditionalWriteOptions = {}
-  ): Promise<SectionResult | WriteConflict> {
+  ): Promise<SectionResult | WriteStop> {
     const committed = await this._editSection(notePath, options, fileContent =>
       writeSection(
         fileContent,
@@ -1547,8 +1640,8 @@ export class VaultManager {
         'replace'
       )
     );
-    if (VaultManager.isConflict(committed)) return committed;
-    return { path: notePath, heading, replaced: true, ...this._shaOut(options, committed.sha) };
+    if (VaultManager.stopped(committed)) return committed;
+    return { path: notePath, heading, replaced: true, ...this._shaOut(options, committed) };
   }
 
   async insertAtMarker(
@@ -1557,7 +1650,7 @@ export class VaultManager {
     content: string,
     position: 'before' | 'after' = 'after',
     options: ConditionalWriteOptions = {}
-  ): Promise<InsertAtMarkerResult | WriteConflict> {
+  ): Promise<InsertAtMarkerResult | WriteStop> {
     const target = await this._readForWrite(notePath, options);
     if (VaultManager.isConflict(target)) return target;
     const fileContent = target.before!;
@@ -1578,13 +1671,13 @@ export class VaultManager {
       fileContent.slice(0, insertPos) + '\n' + content + '\n' + fileContent.slice(insertPos);
 
     const committed = await this._commit(notePath, target, newContent, options);
-    if (VaultManager.isConflict(committed)) return committed;
+    if (VaultManager.stopped(committed)) return committed;
     return {
       path: notePath,
       marker,
       inserted: true,
       position,
-      ...this._shaOut(options, committed.sha),
+      ...this._shaOut(options, committed),
     };
   }
 
@@ -1674,7 +1767,7 @@ export class VaultManager {
     relativePath: string,
     find: string,
     replace: string,
-    options: Required<Omit<FindReplaceOptions, 'recursive' | 'expectedSha'>> & {
+    options: Required<Omit<FindReplaceOptions, 'recursive' | 'expectedSha' | 'guard'>> & {
       recursive: boolean;
     },
     changes: FindReplaceFileResult[]
@@ -1708,7 +1801,7 @@ export class VaultManager {
     relativePath: string,
     find: string,
     replace: string,
-    options: Omit<Required<FindReplaceOptions>, 'recursive' | 'expectedSha'> &
+    options: Omit<Required<FindReplaceOptions>, 'recursive' | 'expectedSha' | 'guard'> &
       ConditionalWriteOptions,
     changes: FindReplaceFileResult[]
   ): Promise<void> {

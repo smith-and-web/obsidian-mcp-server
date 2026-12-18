@@ -271,6 +271,9 @@ export class IndexStore {
       await client.query(
         await fs.readFile(path.resolve(here, '..', '..', 'sql', '006_apply.sql'), 'utf-8')
       );
+      await client.query(
+        await fs.readFile(path.resolve(here, '..', '..', 'sql', '007_agent_changes.sql'), 'utf-8')
+      );
       const existing = await client.query<{ key: string; value: string }>(
         'SELECT key, value FROM meta WHERE key IN ($1, $2, $3)',
         ['embed_model', 'dim', 'schema_version']
@@ -331,6 +334,9 @@ export class IndexStore {
     );
     await this.pool.query(
       await fs.readFile(path.resolve(here, '..', '..', 'sql', '006_apply.sql'), 'utf-8')
+    );
+    await this.pool.query(
+      await fs.readFile(path.resolve(here, '..', '..', 'sql', '007_agent_changes.sql'), 'utf-8')
     );
   }
 
@@ -414,13 +420,13 @@ raw AS (
          coalesce(r.session_id, 'q:' || r.request_id::text) AS sk,
          1.0::float8 AS w, r.path, r.at
   FROM note_reads r
-  WHERE r.collection = $1 AND r.request_id IS NOT NULL
+  WHERE r.collection = $1 AND r.learn AND r.request_id IS NOT NULL
     AND r.at >= $2::timestamptz - make_interval(days => $3)
   UNION ALL
   SELECT 's:' || r.session_id || ':' || ((r.at AT TIME ZONE $5)::date)::text,
          r.session_id, 0.5, r.path, r.at
   FROM note_reads r
-  WHERE r.collection = $1 AND r.request_id IS NULL AND r.session_id IS NOT NULL
+  WHERE r.collection = $1 AND r.learn AND r.request_id IS NULL AND r.session_id IS NOT NULL
     AND r.at >= $2::timestamptz - make_interval(days => $3)
   UNION ALL
   SELECT 'f:' || f.id::text,
@@ -431,7 +437,7 @@ raw AS (
   FROM search_feedback f
   JOIN search_log s ON s.id = f.search_id
   CROSS JOIN LATERAL unnest(f.used_paths) AS p(path)
-  WHERE s.collection = $1 AND f.rating <> 'negative'
+  WHERE s.collection = $1 AND s.learn AND f.rating <> 'negative'
     AND f.at >= $2::timestamptz - make_interval(days => $3)
 ),
 units AS (
@@ -461,7 +467,7 @@ raw AS (
   SELECT coalesce(r.session_id, 'q:' || r.request_id::text, 'r:' || r.id::text) AS sk,
          1.0::float8 AS w, r.path, r.at
   FROM note_reads r
-  WHERE r.collection = $1 AND r.at >= $2::timestamptz - make_interval(days => $3)
+  WHERE r.collection = $1 AND r.learn AND r.at >= $2::timestamptz - make_interval(days => $3)
   UNION ALL
   SELECT coalesce(s.session_id, 'q:' || s.id::text),
          CASE f.source WHEN 'user' THEN 3.0 ELSE 2.0 END,
@@ -470,7 +476,7 @@ raw AS (
   FROM search_feedback f
   JOIN search_log s ON s.id = f.search_id
   CROSS JOIN LATERAL unnest(f.used_paths) AS p(path)
-  WHERE s.collection = $1 AND f.rating <> 'negative'
+  WHERE s.collection = $1 AND s.learn AND f.rating <> 'negative'
     AND f.at >= $2::timestamptz - make_interval(days => $3)
 ),
 days AS (
@@ -1083,6 +1089,8 @@ FROM scores;`,
     results: unknown[];
     shadow?: SearchShadow | null;
     shadowClicks?: SearchShadow | null;
+    actor?: string | null;
+    learn?: boolean;
   }): Promise<void> {
     const shadowClicks =
       row.shadowClicks === undefined || row.shadowClicks === null
@@ -1090,8 +1098,8 @@ FROM scores;`,
         : JSON.stringify(row.shadowClicks);
     await this.pool.query(
       `INSERT INTO search_log
-       (id, collection, session_id, client_name, tool, query, redacted, query_embedding, params, ranker, results, shadow${shadowClicks === null ? '' : ', shadow_clicks'})
-       VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11::jsonb, $12::jsonb${shadowClicks === null ? '' : ', $13::jsonb'})`,
+       (id, collection, session_id, client_name, tool, query, redacted, query_embedding, params, ranker, results, shadow, actor, learn${shadowClicks === null ? '' : ', shadow_clicks'})
+       VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8::vector, $9::jsonb, $10, $11::jsonb, $12::jsonb, $13, $14${shadowClicks === null ? '' : ', $15::jsonb'})`,
       [
         row.id,
         this.collection,
@@ -1105,6 +1113,8 @@ FROM scores;`,
         row.ranker,
         JSON.stringify(row.results),
         row.shadow === undefined || row.shadow === null ? null : JSON.stringify(row.shadow),
+        row.actor ?? null,
+        row.learn ?? true,
         ...(shadowClicks === null ? [] : [shadowClicks]),
       ]
     );
@@ -1117,6 +1127,8 @@ FROM scores;`,
       tool: string;
       path: string;
       requestId: string | null;
+      actor?: string | null;
+      learn?: boolean;
     }[]
   ): Promise<void> {
     const values: unknown[] = [this.collection];
@@ -1127,12 +1139,21 @@ FROM scores;`,
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(row.requestId)
           ? row.requestId
           : null;
-      values.push(row.sessionId, row.clientName, row.tool, row.path, requestId);
+      values.push(
+        row.sessionId,
+        row.clientName,
+        row.tool,
+        row.path,
+        requestId,
+        row.actor ?? null,
+        row.learn ?? true
+      );
       return `($1, $${start}, $${start + 1}, $${start + 2}, $${start + 3},
-        (SELECT id FROM search_log WHERE id = $${start + 4}::uuid AND collection = $1))`;
+        (SELECT id FROM search_log WHERE id = $${start + 4}::uuid AND collection = $1),
+        $${start + 5}, $${start + 6})`;
     });
     await this.pool.query(
-      `INSERT INTO note_reads (collection, session_id, client_name, tool, path, request_id)
+      `INSERT INTO note_reads (collection, session_id, client_name, tool, path, request_id, actor, learn)
        VALUES ${tuples.join(', ')}`,
       values
     );
@@ -1177,12 +1198,23 @@ FROM scores;`,
     transport: SessionTransport;
     clientName: string | null;
     clientVersion: string | null;
+    actor?: string | null;
+    learn?: boolean;
   }): Promise<void> {
     await this.pool.query(
-      `INSERT INTO mcp_sessions (session_id, collection, transport, client_name, client_version)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (session_id) DO UPDATE SET client_name = EXCLUDED.client_name, client_version = EXCLUDED.client_version`,
-      [row.sessionId, this.collection, row.transport, row.clientName, row.clientVersion]
+      `INSERT INTO mcp_sessions (session_id, collection, transport, client_name, client_version, actor, learn)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (session_id) DO UPDATE SET client_name = EXCLUDED.client_name,
+         client_version = EXCLUDED.client_version, actor = EXCLUDED.actor, learn = EXCLUDED.learn`,
+      [
+        row.sessionId,
+        this.collection,
+        row.transport,
+        row.clientName,
+        row.clientVersion,
+        row.actor ?? null,
+        row.learn ?? true,
+      ]
     );
   }
 
@@ -1239,12 +1271,13 @@ FROM scores;`,
       `SELECT count(*) AS total,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (closed_at - connected_at)) / 60)
          FILTER (WHERE closed_at IS NOT NULL) AS median
-       FROM mcp_sessions WHERE collection = $1 AND connected_at >= now() - make_interval(days => $2)`,
+       FROM mcp_sessions WHERE collection = $1 AND learn
+         AND connected_at >= now() - make_interval(days => $2)`,
       [this.collection, days]
     );
     const clients = await this.pool.query<{ client: string; n: string }>(
       `SELECT coalesce(client_name, '(none)') AS client, count(*) AS n FROM mcp_sessions
-       WHERE collection = $1 AND connected_at >= now() - make_interval(days => $2)
+       WHERE collection = $1 AND learn AND connected_at >= now() - make_interval(days => $2)
        GROUP BY 1 ORDER BY 1`,
       [this.collection, days]
     );
@@ -1254,7 +1287,7 @@ FROM scores;`,
   async learnReportSearches(days: number) {
     const result = await this.pool.query<{ tool: string; n: string; redacted: string }>(
       `SELECT tool, count(*) AS n, count(*) FILTER (WHERE redacted) AS redacted FROM search_log
-       WHERE collection = $1 AND at >= now() - make_interval(days => $2) GROUP BY tool`,
+       WHERE collection = $1 AND learn AND at >= now() - make_interval(days => $2) GROUP BY tool`,
       [this.collection, days]
     );
     return result.rows;
@@ -1271,13 +1304,13 @@ FROM scores;`,
       misses: string;
     }>(
       `WITH searches AS (
-         SELECT id, results FROM search_log WHERE collection = $1 AND tool = 'semantic-search'
-           AND at >= now() - make_interval(days => $2)
+         SELECT id, results FROM search_log WHERE collection = $1 AND learn
+           AND tool = 'semantic-search' AND at >= now() - make_interval(days => $2)
        ), reads AS (
          SELECT r.request_id, (SELECT min((hit->>'rank')::int)
            FROM jsonb_array_elements(s.results) hit WHERE hit->>'path' = r.path) AS rank
          FROM note_reads r JOIN searches s ON s.id = r.request_id
-         WHERE r.collection = $1 AND r.at >= now() - make_interval(days => $2)
+         WHERE r.collection = $1 AND r.learn AND r.at >= now() - make_interval(days => $2)
        ) SELECT (SELECT count(*) FROM searches) AS semantic,
          count(DISTINCT request_id) AS linked, count(*) AS reads,
          count(*) FILTER (WHERE rank <= 1) AS at1, count(*) FILTER (WHERE rank <= 3) AS at3,
@@ -1304,7 +1337,7 @@ FROM scores;`,
            WHERE r.request_id = s.id AND r.collection = s.collection
            ORDER BY r.at, r.id LIMIT 1
          ) first_read ON true
-         WHERE s.collection = $1 AND s.at >= now() - make_interval(days => $2)
+         WHERE s.collection = $1 AND s.learn AND s.at >= now() - make_interval(days => $2)
            AND s.shadow IS NOT NULL
        ) SELECT count(*) AS searches,
          avg(CASE WHEN results->0->>'path' IS DISTINCT FROM shadow->'results'->0->>'path' THEN 1.0 ELSE 0.0 END)::float8 AS top1_differs,
@@ -1337,7 +1370,7 @@ FROM scores;`,
            WHERE r.request_id = s.id AND r.collection = s.collection
            ORDER BY r.at, r.id LIMIT 1
          ) first_read ON true
-         WHERE s.collection = $1 AND s.at >= now() - make_interval(days => $2)
+         WHERE s.collection = $1 AND s.learn AND s.at >= now() - make_interval(days => $2)
            AND s.shadow_clicks IS NOT NULL
        ) SELECT count(*) AS searches,
          avg(CASE WHEN results->0->>'path' IS DISTINCT FROM shadow->'results'->0->>'path' THEN 1.0 ELSE 0.0 END)::float8 AS top1_differs,
@@ -1357,7 +1390,7 @@ FROM scores;`,
     }>(
       `WITH searches AS (
          SELECT id, at, session_id, tool FROM search_log
-         WHERE collection = $1 AND at >= now() - make_interval(days => $2)
+         WHERE collection = $1 AND learn AND at >= now() - make_interval(days => $2)
        ) SELECT count(*) AS total,
          count(*) FILTER (WHERE EXISTS (SELECT 1 FROM searches next
            WHERE next.session_id = s.session_id AND next.tool = 'semantic-search'
@@ -1386,7 +1419,7 @@ FROM scores;`,
          count(*) FILTER (WHERE f.rating = 'negative' AND f.source = 'user') AS negative_user,
          count(DISTINCT s.id) FILTER (WHERE s.tool = 'semantic-search') AS covered
        FROM search_feedback f JOIN search_log s ON s.id = f.search_id
-       WHERE s.collection = $1 AND s.at >= now() - make_interval(days => $2)
+       WHERE s.collection = $1 AND s.learn AND s.at >= now() - make_interval(days => $2)
          AND f.at >= now() - make_interval(days => $2)`,
       [this.collection, days]
     );

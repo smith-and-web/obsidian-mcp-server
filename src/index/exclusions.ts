@@ -20,6 +20,7 @@ export const EXCLUDED_DIRECTORY_NAMES: ReadonlySet<string> = new Set([
   '@eaDir', // Synology thumbnail/metadata sidecars
   '@tmp',
   'node_modules',
+  '_agent_trash', // agent notes moved aside by undo-change; never recalled again
 ]);
 
 /** File names skipped wherever they appear. */

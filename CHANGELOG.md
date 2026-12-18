@@ -7,15 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-18
+
+Agents can write to the vault under rules the server enforces: conditional writes, a change ledger with undo, and scoped keys. Every new behaviour is off until configured; with no new settings and no new arguments the server behaves as 1.18.4.
+
 ### Added
 
 - **Conditional writes.** `read-note` (including the outline and `frontmatterOnly` responses), `read-multiple-notes`, `read-section`, `get-frontmatter` and `get-notes-info` return `sha`, the sha256 of the note's full content. Every write tool except `create-note` (`edit-note`, `write-note`, `update-frontmatter`, `add-tags`, `remove-tags`, `append-to-file`, `append-to-section`, `replace-section`, `insert-at-marker`, `find-replace` on one note) takes an optional `expectedSha`. When the note no longer matches, the tool returns `{conflict: true, reason: "sha-mismatch", currentSha}` and writes nothing. A conditional write stages the new content next to the note, re-checks it and renames it over the note; a save that lands between the read and the rename returns `reason: "raced"` instead of being overwritten. Conditional writes return the new `sha`, so a client can chain writes.
 - `create-note` takes `ifAbsent`: the note is created exclusively, and an existing note is left alone (`reason: "exists"`). The default still overwrites.
 - `ATOMIC_WRITES=true` sends every write through the same conditional commit path, with or without `expectedSha` (default `false`). Writes then report their new `sha`.
+- **Scoped keys** (`SCOPED_KEYS_FILE`): a JSON list of keys, each stored as the sha256 of its value, with `scope` `read` or `agent`, `allow`/`deny` path prefixes, and optional `tools`, `changeClasses`, `createPrefixes`, `appendHeading`, `frontmatterKeys` and `learn`. The main `API_KEY` keeps full scope. A scoped key's tool list is filtered and calls outside it are refused. Path arguments outside its prefixes are refused, and every result (search hits, backlinks, tags, listings, recommendations) is filtered, with totals recounted. `_agent_trash/` and hidden folders are never visible to a scoped key. An SSE session belongs to the key that opened it.
+- **Agent writes** for `agent`-scope keys: `create-note` (always `ifAbsent`, only under `createPrefixes`), `append-to-section` (only under `appendHeading`, which is added at the end of the note when missing; the text must end with a block id `^id`) and `update-frontmatter` (only `frontmatterKeys`). Each needs a `changeClass` from the key's list (`agent-log`, `agent-ref`, `agent-inbox`, `agent-status`), and edits need `expectedSha`. The server refuses, without writing: paths outside `allow` or inside `deny`; journal, meeting, Inbox and Clippings notes and decision notes (the maintenance guard); notes tagged with `MAINTAIN_EXCLUDE_TAGS`; notes with frontmatter `agent: no`; guard-pattern hits in the inserted text or the resulting note; notes modified in the last `AGENT_MIN_AGE_MINUTES` (default 15); more than `AGENT_DAILY_CAP` writes per key in 24 hours (default 30). Agent writes are off unless `AGENT_WRITES=true`, and are frozen while the file named by `AGENT_WRITES_FLAG_FILE` exists (or cannot be checked).
+- **Change ledger for agent writes.** Each agent write records a `brain_changes` row (actor, class, before text and sha, after sha, block id, inserted text, optional `requestId`) in the same step as the write; if the row cannot be recorded, the write is rolled back. The result carries `changeId`.
+- `undo-change {changeId, dry}`: restores a note exactly when it is unchanged since; otherwise removes only the agent's block when it is still byte-identical and the only line carrying its `^id`, and refuses anything else. Undoing an agent-created note moves it to `_agent_trash/<date>/` (never deleted; the indexer skips that folder). The full key can undo any change; a scoped key only its own agent changes. `node dist/undo.js` applies the same rules.
+- `list-changes {since, actor, class, limit}` for a daily digest; a scoped key sees only its own changes.
+- Learning signals record their actor: `mcp_sessions`, `search_log` and `note_reads` get `actor` (key name, or `full`) and `learn`. Rows from a key with `learn: false` are still logged, but heat, trails, co-read, the click rerank and the learn report leave them out. `search-feedback` is only available to a scoped key that lists it in `tools`.
+- MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on every tool.
+- `/health` reports the server version, the number of read and agent keys (never the keys), `atomicWrites` and whether agent writes are enabled.
+- Migration `sql/007_agent_changes.sql`, applied on start (idempotent).
 
 ### Changed
 
 - Every write tool now realpath-checks the path: a write through a symlinked directory that leads outside the vault, or to a symlinked note, is refused. Reads are unchanged.
+- Maintenance auto-apply's weekly cap and report count only maintenance changes, not agent writes.
+- `/api/related` and `/api/graph` need the main key; scoped keys get `403`.
 
 ## [1.18.4] - 2026-12-10
 
