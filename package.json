@@ -65,7 +65,7 @@
     "obsidian-mcp-indexer": "dist/indexer.js"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "express": "^5.2.1",
     "gray-matter": "^4.0.3",
     "micromark": "4.0.3",
@@ -77,14 +77,14 @@
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.5",
     "@types/pg": "^8.23.1",
-    "@typescript-eslint/eslint-plugin": "^8.52.0",
-    "@typescript-eslint/parser": "^8.52.0",
-    "eslint": "^10.12.0",
+    "@typescript-eslint/eslint-plugin": "^8.78.0",
+    "@typescript-eslint/parser": "^8.78.0",
+    "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.4",
     "prettier": "^3.7.4",
     "tsx": "^4.21.0",
     "typescript": "^6.0.3",
-    "vitest": "^4.0.16"
+    "vitest": "^4.1.12"
   }
 }
